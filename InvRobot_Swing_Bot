@@ -1,0 +1,225 @@
+#!/usr/bin/env python3
+import os
+import json
+import time
+import signal
+import logging
+from datetime import datetime, date
+from typing import Dict, Any
+
+import yfinance as yf
+import requests
+import pandas as pd
+
+# --- Configuration (use environment variables; do NOT hardcode tokens) ---
+BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
+CHAT_ID = os.getenv("TELEGRAM_CHAT_ID")  # as string
+if not BOT_TOKEN or not CHAT_ID:
+    raise SystemExit("Missing TELEGAM_BOT_TOKEN or TELEGRAM_CHAT_ID environment variables")
+
+TICKERS = ["AAPL", "NVDA", "MSFT", "AMZN", "GOOGL", "TSLA", "META"]
+SIGNALS_FILE = "sent_signals.json"  # persists last sent dates per symbol
+SLEEP_SECONDS = int(os.getenv("SLEEP_SECONDS", "900"))  # default 15 minutes
+
+# --- Logging ---
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s %(levelname)s %(message)s",
+)
+logger = logging.getLogger("market-scanner")
+
+# --- HTTP session ---
+session = requests.Session()
+session.headers.update({"User-Agent": "market-scanner/1.0 (+https://example.com)"})
+REQUEST_TIMEOUT = 10
+
+# --- Graceful shutdown ---
+stop_requested = False
+
+
+def handle_sigterm(signum, frame):
+    global stop_requested
+    logger.info("Shutdown requested (signal %s)", signum)
+    stop_requested = True
+
+
+signal.signal(signal.SIGINT, handle_sigterm)
+signal.signal(signal.SIGTERM, handle_sigterm)
+
+
+# --- Persistent sent signals ---
+def load_sent_signals() -> Dict[str, Any]:
+    try:
+        with open(SIGNALS_FILE, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return {}
+    except Exception as e:
+        logger.exception("Failed to load signals file: %s", e)
+        return {}
+
+
+def save_sent_signals(data: Dict[str, Any]) -> None:
+    try:
+        with open(SIGNALS_FILE, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+    except Exception:
+        logger.exception("Failed to save signals file")
+
+
+sent_signals = load_sent_signals()
+
+
+# --- Telegram sending ---
+def send_telegram(text: str) -> Dict[str, Any]:
+    url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
+    payload = {"chat_id": CHAT_ID, "text": text.strip(), "parse_mode": "Markdown"}
+    try:
+        resp = session.post(url, json=payload, timeout=REQUEST_TIMEOUT)
+        resp.raise_for_status()
+        return resp.json()
+    except Exception as e:
+        logger.exception("Failed to send telegram message: %s", e)
+        return {"ok": False, "error": str(e)}
+
+
+# --- Pattern detection ---
+def check_hammer(df: pd.DataFrame) -> bool:
+    """
+    Identify a Hammer candle on the most recent row.
+    Conditions (simplified):
+    - Small body relative to lower shadow (lower shadow >= 2 * body)
+    - Upper shadow is small (upper_shadow <= body)
+    - Body must be > 0 to avoid divide-by-zero / degenerate cases
+    """
+    if df.empty:
+        return False
+    latest = df.iloc[-1]
+    o = float(latest["Open"])
+    c = float(latest["Close"])
+    h = float(latest["High"])
+    l = float(latest["Low"])
+    body = abs(c - o)
+    if body <= 0:
+        return False
+    lower_shadow = min(o, c) - l
+    upper_shadow = h - max(o, c)
+    return (lower_shadow >= 2 * body) and (upper_shadow <= body)
+
+
+def compute_pcr_safe(option_chain) -> float:
+    """
+    Compute put/call ratio safely. Return 1.0 as neutral fallback.
+    Expects option_chain with .calls and .puts DataFrames that may contain NaNs.
+    """
+    try:
+        calls = option_chain.calls
+        puts = option_chain.puts
+        if calls is None or puts is None:
+            return 1.0
+        call_vol = calls.get("volume", pd.Series(dtype=float)).fillna(0).sum()
+        put_vol = puts.get("volume", pd.Series(dtype=float)).fillna(0).sum()
+        if call_vol <= 0:
+            return 1.0
+        return round(float(put_vol) / float(call_vol), 2)
+    except Exception:
+        logger.exception("Error computing PCR")
+        return 1.0
+
+
+def should_send_for_symbol(symbol: str) -> bool:
+    """
+    Only send one signal per symbol per day by default.
+    You can enhance this logic to include threshold changes, cooldown windows, or different dedup rules.
+    """
+    today_str = date.today().isoformat()
+    last = sent_signals.get(symbol)
+    return last != today_str
+
+
+def mark_sent(symbol: str) -> None:
+    sent_signals[symbol] = date.today().isoformat()
+    save_sent_signals(sent_signals)
+
+
+# --- Main analysis loop ---
+def analyze_market():
+    logger.info("Starting market scan for %s symbols", len(TICKERS))
+    for symbol in TICKERS:
+        if stop_requested:
+            logger.info("Stop requested; breaking analysis loop")
+            break
+        try:
+            ticker = yf.Ticker(symbol)
+
+            # Fetch historical daily data for 10 years
+            hist_10y = ticker.history(period="10y", interval="1d", auto_adjust=False)
+            if hist_10y.empty or len(hist_10y) < 50:
+                logger.warning("%s: insufficient historical data", symbol)
+                continue
+
+            # Use last close as current price
+            current_price = round(float(hist_10y["Close"].iloc[-1]), 2)
+            mean_10y = round(float(hist_10y["Close"].mean()), 2)
+
+            is_hammer = check_hammer(hist_10y)
+
+            # Compute PCR (safe)
+            pcr = 1.0
+            try:
+                expirations = getattr(ticker, "expirations", []) or []
+                if expirations:
+                    # choose the nearest expiration
+                    opt = ticker.option_chain(expirations[0])
+                    pcr = compute_pcr_safe(opt)
+                else:
+                    pcr = 1.0
+            except Exception:
+                logger.exception("Options fetch failed for %s; using default pcr=1.0", symbol)
+                pcr = 1.0
+
+            bullish = (pcr < 0.7)
+            should_send = (is_hammer or bullish) and should_send_for_symbol(symbol)
+
+            logger.info("%s price=%s mean=%s pcr=%s hammer=%s send=%s", symbol, current_price, mean_10y, pcr, is_hammer, should_send)
+
+            if should_send:
+                status = "Потенциалды өсу аймағы анықталды."
+                pcr_text = f"{pcr} ({'Бычий 🚀' if bullish else 'Нейтралды'})"
+                hammer_text = "Табылды ✅" if is_hammer else "Жоқ ❌"
+
+                msg = (
+                    f"🚨 **ЖАҢА ИНВЕСТИЦИЯЛЫҚ СИГНАЛ: {symbol}**\n\n"
+                    f"💵 **Реалды ағымдағы баға:** ${current_price}\n"
+                    f"📉 **10 жылдық орташа баға:** ${mean_10y}\n"
+                    f"📊 **Put/Call Ratio:** {pcr_text}\n"
+                    f"🔨 **Hammer свечасы:** {hammer_text}\n\n"
+                    f"💡 **Статус:** {status}"
+                )
+                send_telegram(msg)
+                mark_sent(symbol)
+                logger.info("Signal sent for %s", symbol)
+
+            # small pause to avoid hammering yfinance / network
+            time.sleep(1)
+        except Exception:
+            logger.exception("Unexpected error analyzing %s", symbol)
+
+
+if __name__ == "__main__":
+    logger.info("Bot started; sending startup message")
+    send_telegram("🤖 *Бот іске қосылды!* Нарық талдануда...")
+
+    try:
+        while not stop_requested:
+            analyze_market()
+            # Sleep in short increments so we can shutdown quicker
+            slept = 0
+            while slept < SLEEP_SECONDS and not stop_requested:
+                time.sleep(1)
+                slept += 1
+    except Exception:
+        logger.exception("Fatal error in main loop")
+    finally:
+        logger.info("Bot shutting down")
+        send_telegram("🤖 *Бот тоқтатылды.*")
